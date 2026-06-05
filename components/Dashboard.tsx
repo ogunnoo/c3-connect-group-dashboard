@@ -1,0 +1,859 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import {
+  ComposedChart,
+  Bar,
+  Line,
+  Area,
+  AreaChart,
+  PieChart,
+  Pie,
+  Cell,
+  BarChart,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+  Legend,
+  ReferenceDot,
+} from "recharts";
+
+const CAMPUSES = ["all", "Downtown", "Midtown", "Hamilton", "Mexico City"] as const;
+const GRANS = ["daily", "weekly", "monthly"] as const;
+
+type Payload = {
+  meta: {
+    campus: string;
+    granularity: string;
+    builtAt: number;
+    stale: boolean;
+    range: { from: number | null; to: number | null };
+  };
+  cards: {
+    totalMembers: number;
+    totalGroups: number;
+    avgGroupSize: number;
+    pctServing: number;
+    servingCount: number;
+    attendanceRate: number;
+    attendanceDeltaPct: number | null;
+    attendanceCoverage: number;
+    signupsThisPeriod: number;
+    signupsDeltaPct: number | null;
+  };
+  trend: { bucket: string; signups: number; cumulative: number }[];
+  attendanceTrend: { bucket: string; rate: number; present: number; total: number }[];
+  sizeBuckets: { label: string; count: number }[];
+  leaders: { leaderCount: number; membersPerLeader: number };
+  campusBreakdown: { campus: string; members: number; groups: number }[];
+  funnel: { stage: string; value: number; pctOfTop: number }[];
+  atRisk: {
+    atRiskCount: number;
+    trackedMembers: number;
+    atRiskPct: number;
+    byCampus: { campus: string; atRisk: number; tracked: number }[];
+    topGroups: { groupId: string; name: string; atRisk: number; tracked: number }[];
+  };
+};
+
+const ACCENT = "#f97316";
+const ACCENT_SOFT = "#fb923c";
+const ACCENT_PALE = "#7c2d12";
+const AMBER = "#fbbf24";
+
+// Semantic status palette — reserved for "how am I doing vs. goal", distinct
+// from the orange brand/data colors so a warning actually reads as a warning.
+const STATUS = { good: "#34d399", warn: "#fbbf24", bad: "#fb7185" } as const;
+type Status = keyof typeof STATUS;
+
+// Business goal lines. These are the "is this good?" reference points.
+const TARGETS = {
+  serving: 0.7,
+  attendance: 0.7,
+  atRisk: 0.15, // ceiling — at or below is healthy
+  groupSizeMin: 5,
+  groupSizeMax: 12,
+};
+
+const servingStatus = (v: number): Status =>
+  v >= TARGETS.serving ? "good" : v >= 0.5 ? "warn" : "bad";
+const attendanceStatus = (rate: number, coverage: number): Status =>
+  coverage < 0.25 ? "warn" : rate >= TARGETS.attendance ? "good" : rate >= 0.5 ? "warn" : "bad";
+const groupSizeStatus = (v: number): Status =>
+  v >= TARGETS.groupSizeMin && v <= TARGETS.groupSizeMax ? "good" : "warn";
+const atRiskStatus = (p: number): Status =>
+  p <= TARGETS.atRisk ? "good" : p <= 0.3 ? "warn" : "bad";
+
+const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
+const num = (n: number) => Math.round(n).toLocaleString();
+
+function Delta({ value, suffix }: { value: number | null; suffix?: string }) {
+  if (value === null) return null;
+  const up = value >= 0;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-semibold"
+      style={{
+        backgroundColor: up ? "rgba(52,211,153,0.12)" : "rgba(251,113,133,0.12)",
+        color: up ? "var(--good)" : "var(--bad)",
+      }}
+    >
+      {up ? "▲" : "▼"} {Math.abs(value * 100).toFixed(0)}%{suffix ? ` ${suffix}` : ""}
+    </span>
+  );
+}
+
+function Kpi({
+  label,
+  value,
+  dot,
+  delta,
+  deltaSuffix,
+  sub,
+  primary,
+  status,
+  target,
+  caution,
+}: {
+  label: string;
+  value: string;
+  dot?: string;
+  delta?: number | null;
+  deltaSuffix?: string;
+  sub?: string;
+  primary?: boolean;
+  status?: Status;
+  target?: string;
+  caution?: string;
+}) {
+  const dotColor = status ? STATUS[status] : dot;
+  return (
+    <div
+      className={primary ? "rounded-2xl p-5" : "panel p-5"}
+      style={
+        primary
+          ? {
+              background: "linear-gradient(135deg, #9a3412 0%, #ea580c 60%, #fb923c 120%)",
+              boxShadow: "0 10px 40px -12px rgba(249,115,22,0.55)",
+            }
+          : undefined
+      }
+    >
+      <div className="flex items-center gap-2">
+        {dotColor && <span className="dot" style={{ backgroundColor: dotColor }} />}
+        <span
+          className="text-[0.6875rem] font-semibold uppercase tracking-wider"
+          style={{ color: primary ? "rgba(255,255,255,0.85)" : "var(--muted-2)" }}
+        >
+          {label}
+        </span>
+      </div>
+      <div className="mt-3 flex items-end gap-2">
+        <span
+          className="kpi-number text-3xl sm:text-4xl"
+          style={{ color: primary ? "#fff" : "var(--text)" }}
+        >
+          {value}
+        </span>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        {delta !== undefined && <Delta value={delta} />}
+        {sub && (
+          <span
+            className="text-xs"
+            style={{ color: primary ? "rgba(255,255,255,0.8)" : "var(--muted)" }}
+          >
+            {sub}
+          </span>
+        )}
+      </div>
+      {target && (
+        <div className="mt-1.5 flex items-center gap-1.5">
+          <span className="text-[0.65rem]" style={{ color: status ? STATUS[status] : "var(--muted-2)" }}>
+            ●
+          </span>
+          <span className="text-[0.7rem]" style={{ color: "var(--muted-2)" }}>
+            {target}
+          </span>
+        </div>
+      )}
+      {caution && (
+        <div
+          className="mt-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.65rem] font-medium"
+          style={{ backgroundColor: "rgba(251,191,36,0.14)", color: AMBER }}
+        >
+          ⚠ {caution}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Panel({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="panel p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <h3 className="eyebrow">{title}</h3>
+        {hint && (
+          <span className="text-xs" style={{ color: "var(--muted-2)" }}>
+            {hint}
+          </span>
+        )}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export default function Dashboard() {
+  const [view, setView] = useState<"home" | "overview">("home");
+  const [campus, setCampus] = useState<(typeof CAMPUSES)[number]>("all");
+  const [gran, setGran] = useState<(typeof GRANS)[number]>("weekly");
+  const [from, setFrom] = useState<string>("");
+  const [to, setTo] = useState<string>("");
+  const [light, setLight] = useState(false);
+  const [data, setData] = useState<Payload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    const params = new URLSearchParams({ campus, granularity: gran });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    fetch(`/api/metrics?${params.toString()}`)
+      .then(async (r) => {
+        if (!r.ok) throw new Error((await r.json()).error ?? `HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((d) => !cancelled && setData(d))
+      .catch((e) => !cancelled && setError(e.message))
+      .finally(() => !cancelled && setLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [campus, gran, from, to]);
+
+  const c = data?.cards;
+
+  // Data-quality flags — surfaced honestly so headline numbers can't mislead.
+  const signupSpike = !!c && c.signupsDeltaPct !== null && c.signupsDeltaPct > 0.75;
+  const lowCoverage = !!c && c.attendanceCoverage < 0.25;
+
+  // Auto-generated executive takeaway: a headline + the caveats that matter.
+  const narrative = (() => {
+    if (!c || !data) return null;
+    const lines: { tone: "good" | "warn" | "info"; text: string }[] = [];
+    lines.push({
+      tone: servingStatus(c.pctServing) === "good" ? "good" : "info",
+      text: `${pct(c.pctServing)} of ${num(c.totalMembers)} people in connect groups are serving on a team${
+        c.pctServing < TARGETS.serving ? ` — below the ${pct(TARGETS.serving)} goal.` : "."
+      }`,
+    });
+    if (data.atRisk.atRiskCount > 0) {
+      const top = data.atRisk.topGroups[0];
+      lines.push({
+        tone: atRiskStatus(data.atRisk.atRiskPct) === "good" ? "good" : "warn",
+        text: `${num(data.atRisk.atRiskCount)} of ${num(
+          data.atRisk.trackedMembers
+        )} tracked members are at risk (<40% attendance)${
+          top ? `, concentrated in "${top.name}".` : "."
+        }`,
+      });
+    }
+    if (lowCoverage) {
+      lines.push({
+        tone: "warn",
+        text: `Attendance reflects only ${pct(
+          c.attendanceCoverage
+        )} of groups logging attendance — treat the rate as directional, not definitive.`,
+      });
+    }
+    if (signupSpike) {
+      lines.push({
+        tone: "warn",
+        text: `The recent signup jump likely includes bulk-imported records — verify before reporting it as organic growth.`,
+      });
+    }
+    return lines;
+  })();
+
+  const axis = light ? "#a8a29e" : "#52525b";
+  const grid = light ? "rgba(0,0,0,0.06)" : "rgba(255,255,255,0.06)";
+  const tip = {
+    backgroundColor: light ? "#ffffff" : "#1c1b20",
+    border: `1px solid ${light ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.12)"}`,
+    borderRadius: 12,
+    color: light ? "#1c1917" : "#f5f5f4",
+    fontSize: 12,
+  };
+  const tickStyle = { fontSize: 11, fill: axis };
+
+  return (
+    <main className={`app ${light ? "theme-light" : ""}`}>
+      <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-7">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-lg font-bold">
+              <span style={{ color: "var(--accent)" }}>Connect Groups</span>{" "}
+              <span style={{ color: "var(--text)" }}>Dashboard</span>
+            </h1>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Connect Group Health Dashboard
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setLight((v) => !v)}
+              className="field flex h-9 w-9 items-center justify-center text-sm"
+              aria-label="Toggle theme"
+            >
+              {light ? "🌙" : "☀️"}
+            </button>
+            <div
+              className="flex items-center gap-2 rounded-full px-3 py-1.5 text-xs"
+              style={{ backgroundColor: "var(--panel)", border: "1px solid var(--border)" }}
+            >
+              <span
+                className="dot"
+                style={{ backgroundColor: data?.meta.stale ? AMBER : "var(--good)" }}
+              />
+              <span style={{ color: "var(--muted)" }}>
+                {data?.meta.stale ? "Refreshing" : "Synced"}
+              </span>
+              <span className="hidden font-medium sm:inline" style={{ color: "var(--text)" }}>
+                {data ? new Date(data.meta.builtAt).toLocaleString() : "—"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Nav tabs */}
+        <nav
+          className="mt-6 flex items-center gap-6"
+          style={{ borderBottom: "1px solid var(--border)" }}
+        >
+          {(["home", "overview"] as const).map((v) => {
+            const active = view === v;
+            return (
+              <button
+                key={v}
+                onClick={() => setView(v)}
+                className="relative pb-3 text-sm font-semibold capitalize transition-colors"
+                style={{
+                  color: active ? "var(--text)" : "var(--muted)",
+                  borderBottom: active
+                    ? "2px solid var(--accent)"
+                    : "2px solid transparent",
+                  marginBottom: "-1px",
+                }}
+              >
+                {v}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Home view */}
+        {view === "home" && (
+          <div className="mt-10">
+            <p className="eyebrow">Overview</p>
+            <h2
+              className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl"
+              style={{ color: "var(--text)" }}
+            >
+              Welcome to the Connect Groups Dashboard
+            </h2>
+            <p className="mt-3 max-w-2xl text-sm" style={{ color: "var(--muted)" }}>
+              Track signups, attendance, serving participation, and group health
+              across every campus — sourced live from Planning Center. Open the
+              Overview to explore the full breakdown.
+            </p>
+
+            {error && (
+              <div
+                className="mt-8 rounded-xl p-4"
+                style={{
+                  backgroundColor: "rgba(251,113,133,0.1)",
+                  color: "var(--bad)",
+                  border: "1px solid rgba(251,113,133,0.25)",
+                }}
+              >
+                Error: {error}
+              </div>
+            )}
+            {loading && !c && (
+              <div className="mt-8 text-sm" style={{ color: "var(--muted)" }}>
+                Loading from Planning Center…
+              </div>
+            )}
+
+            {c && data && (
+              <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-2">
+                <button
+                  onClick={() => setView("overview")}
+                  className="panel p-6 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <p className="eyebrow">Groups &amp; Signups</p>
+                  <div className="mt-4 flex items-end gap-4 sm:gap-6">
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: "var(--text)" }}>
+                        {num(c.totalMembers)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        people in {c.totalGroups} groups
+                      </div>
+                    </div>
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: ACCENT_SOFT }}>
+                        {num(c.signupsThisPeriod)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        signups ({gran})
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="mt-5 inline-block text-sm font-semibold"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    Open Overview →
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setView("overview")}
+                  className="panel p-6 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <p className="eyebrow">Engagement &amp; Serving</p>
+                  <div className="mt-4 flex items-end gap-4 sm:gap-6">
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: "var(--text)" }}>
+                        {pct(c.attendanceRate)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        attendance rate
+                      </div>
+                    </div>
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: ACCENT_SOFT }}>
+                        {pct(c.pctServing)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        serving (90d)
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="mt-5 inline-block text-sm font-semibold"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    Open Overview →
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Filter bar */}
+        {view === "overview" && (
+        <>
+        <div className="mt-7 flex flex-wrap items-center gap-3">
+          <span className="eyebrow mr-1">Filter by</span>
+          <div className="relative">
+            <select
+              value={campus}
+              onChange={(e) => setCampus(e.target.value as any)}
+              className="field appearance-none py-2 pl-3 pr-9 text-sm font-medium focus:outline-none"
+            >
+              {CAMPUSES.map((cmp) => (
+                <option key={cmp} value={cmp}>
+                  {cmp === "all" ? "All campuses" : cmp}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs" style={{ color: "var(--muted)" }}>▾</span>
+          </div>
+          <div className="relative">
+            <select
+              value={gran}
+              onChange={(e) => setGran(e.target.value as any)}
+              className="field appearance-none py-2 pl-3 pr-9 text-sm font-medium capitalize focus:outline-none"
+            >
+              {GRANS.map((g) => (
+                <option key={g} value={g}>
+                  {g}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs" style={{ color: "var(--muted)" }}>▾</span>
+          </div>
+          <div className="field flex items-center gap-2 px-3 py-1.5">
+            <input
+              type="date"
+              value={from}
+              onChange={(e) => setFrom(e.target.value)}
+              className="bg-transparent text-sm focus:outline-none"
+              style={{ color: "var(--text)", colorScheme: light ? "light" : "dark" }}
+              aria-label="From date"
+            />
+            <span style={{ color: "var(--muted-2)" }}>–</span>
+            <input
+              type="date"
+              value={to}
+              onChange={(e) => setTo(e.target.value)}
+              className="bg-transparent text-sm focus:outline-none"
+              style={{ color: "var(--text)", colorScheme: light ? "light" : "dark" }}
+              aria-label="To date"
+            />
+            {(from || to) && (
+              <button
+                onClick={() => {
+                  setFrom("");
+                  setTo("");
+                }}
+                className="text-sm"
+                style={{ color: "var(--muted)" }}
+                aria-label="Clear date range"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+
+        {loading && (
+          <div className="mt-10 text-center" style={{ color: "var(--muted)" }}>
+            Loading from Planning Center… first load can take a moment while the cache warms.
+          </div>
+        )}
+        {error && (
+          <div
+            className="mt-10 rounded-xl p-4"
+            style={{ backgroundColor: "rgba(251,113,133,0.1)", color: "var(--bad)", border: "1px solid rgba(251,113,133,0.25)" }}
+          >
+            Error: {error}
+          </div>
+        )}
+
+        {c && data && (
+          <>
+            {/* Executive takeaway */}
+            {narrative && narrative.length > 0 && (
+              <div
+                className="panel mt-6 p-5"
+                style={{ borderLeft: "3px solid var(--accent)" }}
+              >
+                <p className="eyebrow mb-3">Executive summary</p>
+                <ul className="space-y-2">
+                  {narrative.map((l, i) => (
+                    <li key={i} className="flex items-start gap-2.5 text-sm" style={{ color: "var(--text)" }}>
+                      <span
+                        className="mt-1.5 inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{
+                          backgroundColor:
+                            l.tone === "good" ? STATUS.good : l.tone === "warn" ? STATUS.warn : ACCENT,
+                        }}
+                      />
+                      <span>{l.text}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* KPI cards */}
+            <div className="mt-6 grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
+              <Kpi
+                label="People in groups"
+                value={num(c.totalMembers)}
+                sub={`${c.totalGroups} groups`}
+                primary
+              />
+              <Kpi
+                label={`Signups (${gran})`}
+                value={num(c.signupsThisPeriod)}
+                dot={ACCENT}
+                delta={signupSpike ? undefined : c.signupsDeltaPct}
+                sub="vs prior period"
+                caution={signupSpike ? "Likely bulk-import spike" : undefined}
+              />
+              <Kpi
+                label="Attendance"
+                value={pct(c.attendanceRate)}
+                status={attendanceStatus(c.attendanceRate, c.attendanceCoverage)}
+                delta={lowCoverage ? undefined : c.attendanceDeltaPct}
+                sub={`Target ${pct(TARGETS.attendance)}`}
+                caution={lowCoverage ? `Only ${pct(c.attendanceCoverage)} of groups reporting` : undefined}
+              />
+              <Kpi
+                label="% Serving (90d)"
+                value={pct(c.pctServing)}
+                status={servingStatus(c.pctServing)}
+                sub={`${num(c.servingCount)} of ${num(c.totalMembers)}`}
+                target={`Target ${pct(TARGETS.serving)}`}
+              />
+              <Kpi
+                label="Avg group size"
+                value={c.avgGroupSize.toFixed(1)}
+                status={groupSizeStatus(c.avgGroupSize)}
+                sub={`${data.leaders.membersPerLeader.toFixed(1)} / leader`}
+                target={`Healthy ${TARGETS.groupSizeMin}–${TARGETS.groupSizeMax}`}
+              />
+            </div>
+
+            {/* At-risk + serving */}
+            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+              <div className="lg:col-span-2">
+                <Panel title="At-risk members" hint="< 40% attendance">
+                  <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+                    <div className="flex flex-col items-center justify-center sm:w-40 sm:shrink-0">
+                      <div
+                        className="text-5xl font-bold"
+                        style={{ color: STATUS[atRiskStatus(data.atRisk.atRiskPct)] }}
+                      >
+                        {num(data.atRisk.atRiskCount)}
+                      </div>
+                      <div className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
+                        of {num(data.atRisk.trackedMembers)} tracked
+                      </div>
+                      <div
+                        className="mt-1 text-sm font-semibold"
+                        style={{ color: STATUS[atRiskStatus(data.atRisk.atRiskPct)] }}
+                      >
+                        {pct(data.atRisk.atRiskPct)} at risk
+                      </div>
+                    </div>
+                    <div className="flex-1">
+                      <div className="eyebrow mb-2">Where to focus</div>
+                      {data.atRisk.topGroups.length > 0 ? (
+                        <ul className="space-y-2">
+                          {data.atRisk.topGroups.map((g) => (
+                            <li key={g.groupId} className="flex items-center gap-3 text-sm">
+                              <span className="flex-1 truncate" style={{ color: "var(--text)" }}>
+                                {g.name}
+                              </span>
+                              <div
+                                className="hidden h-1.5 w-24 overflow-hidden rounded-full sm:block"
+                                style={{ backgroundColor: "var(--panel-2)" }}
+                              >
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${(g.atRisk / g.tracked) * 100}%`,
+                                    backgroundColor: "var(--bad)",
+                                  }}
+                                />
+                              </div>
+                              <span className="w-12 shrink-0 text-right font-semibold" style={{ color: "var(--bad)" }}>
+                                {g.atRisk}
+                                <span style={{ color: "var(--muted-2)" }}>/{g.tracked}</span>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-sm" style={{ color: "var(--muted)" }}>
+                          No at-risk members in the selected range.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-4 text-xs" style={{ color: "var(--muted-2)" }}>
+                    Attended fewer than 40% of their group&apos;s logged gatherings (min 2).
+                    {lowCoverage && " Counts limited by attendance-logging coverage."}
+                  </div>
+                </Panel>
+              </div>
+
+              <Panel title="% Serving on a team" hint="last 90 days">
+                <ResponsiveContainer width="100%" height={250}>
+                  <PieChart>
+                    <Pie
+                      data={[
+                        { name: "Serving", value: c.servingCount },
+                        { name: "Not serving", value: Math.max(c.totalMembers - c.servingCount, 0) },
+                      ]}
+                      dataKey="value"
+                      innerRadius={65}
+                      outerRadius={95}
+                      startAngle={90}
+                      endAngle={-270}
+                      stroke="none"
+                    >
+                      <Cell fill={ACCENT} />
+                      <Cell fill={light ? "#fed7aa" : ACCENT_PALE} />
+                    </Pie>
+                    <Tooltip contentStyle={tip} />
+                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="text-center text-2xl font-bold" style={{ color: ACCENT_SOFT }}>
+                  {pct(c.pctServing)}
+                </div>
+              </Panel>
+            </div>
+
+            {/* Attendance + size */}
+            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+              <div className="lg:col-span-2">
+                <Panel title="Connect group attendance %" hint={`by ${gran}`}>
+                  <ResponsiveContainer width="100%" height={260}>
+                    <AreaChart data={data.attendanceTrend}>
+                      <defs>
+                        <linearGradient id="att" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor={ACCENT} stopOpacity={0.45} />
+                          <stop offset="100%" stopColor={ACCENT} stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke={grid} vertical={false} />
+                      <XAxis dataKey="bucket" tick={tickStyle} stroke={axis} />
+                      <YAxis tickFormatter={(v) => `${Math.round(v * 100)}%`} domain={[0, 1]} tick={tickStyle} stroke={axis} />
+                      <Tooltip contentStyle={tip} formatter={(v: number) => pct(v)} />
+                      <Area type="monotone" dataKey="rate" name="Attendance" stroke={ACCENT} strokeWidth={2} fill="url(#att)" />
+                      {(() => {
+                        const peak = data.attendanceTrend.reduce(
+                          (best, p) => (p.rate > best.rate ? p : best),
+                          data.attendanceTrend[0]
+                        );
+                        if (!peak) return null;
+                        return (
+                          <ReferenceDot
+                            x={peak.bucket}
+                            y={peak.rate}
+                            r={5}
+                            fill={ACCENT}
+                            stroke={light ? "#ffffff" : "#0a0a0b"}
+                            strokeWidth={2}
+                            label={{
+                              value: pct(peak.rate),
+                              position: "top",
+                              fill: ACCENT,
+                              fontSize: 12,
+                              fontWeight: 700,
+                            }}
+                          />
+                        );
+                      })()}
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </Panel>
+              </div>
+
+              <Panel title="Group health (size)">
+                <ResponsiveContainer width="100%" height={260}>
+                  <BarChart data={data.sizeBuckets} layout="vertical" margin={{ left: 20 }}>
+                    <defs>
+                      <linearGradient id="barH" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0%" stopColor={ACCENT_SOFT} stopOpacity={0.35} />
+                        <stop offset="100%" stopColor={ACCENT} stopOpacity={1} />
+                      </linearGradient>
+                    </defs>
+                    <XAxis type="number" tick={tickStyle} stroke={axis} />
+                    <YAxis type="category" dataKey="label" width={95} tick={tickStyle} stroke={axis} />
+                    <Tooltip contentStyle={tip} cursor={{ fill: "rgba(249,115,22,0.08)" }} />
+                    <Bar dataKey="count" fill="url(#barH)" radius={[0, 3, 3, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </Panel>
+            </div>
+
+            {/* Signups + funnel */}
+            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+              <div className="lg:col-span-2">
+                <Panel title="Signup trend & cumulative" hint={`by ${gran}`}>
+                  <ResponsiveContainer width="100%" height={300}>
+                    <ComposedChart data={data.trend}>
+                      <defs>
+                        <linearGradient id="barV" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor={ACCENT} stopOpacity={1} />
+                          <stop offset="100%" stopColor={ACCENT_SOFT} stopOpacity={0.35} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke={grid} vertical={false} />
+                      <XAxis dataKey="bucket" tick={tickStyle} stroke={axis} />
+                      <YAxis yAxisId="l" tick={tickStyle} stroke={axis} />
+                      <YAxis yAxisId="r" orientation="right" tick={tickStyle} stroke={axis} />
+                      <Tooltip contentStyle={tip} cursor={{ fill: "rgba(249,115,22,0.08)" }} />
+                      <Legend wrapperStyle={{ fontSize: 12 }} />
+                      <Bar yAxisId="l" dataKey="signups" name="Signups" fill="url(#barV)" radius={[3, 3, 0, 0]} />
+                      <Line yAxisId="r" type="monotone" dataKey="cumulative" name="Cumulative" stroke={AMBER} strokeWidth={2} dot={false} />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                  {signupSpike && (
+                    <div className="mt-1 text-center text-xs" style={{ color: AMBER }}>
+                      ⚠ Spikes likely reflect bulk imports in join dates, not organic signups.
+                    </div>
+                  )}
+                </Panel>
+              </div>
+
+              <Panel title="Assimilation funnel" hint="group → serving">
+                <div className="flex flex-col gap-4 py-2">
+                  {data.funnel.map((f, i) => (
+                    <div key={f.stage}>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-sm" style={{ color: "var(--muted)" }}>
+                          {f.stage}
+                        </span>
+                        <span
+                          className="kpi-number text-2xl"
+                          style={{ color: i === 0 ? "var(--text)" : ACCENT_SOFT }}
+                        >
+                          {num(f.value)}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full"
+                        style={{ backgroundColor: "var(--panel-2)" }}
+                      >
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${Math.max(f.pctOfTop * 100, 2)}%`,
+                            background: `linear-gradient(90deg, ${ACCENT}, ${ACCENT_SOFT})`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                  <div
+                    className="mt-1 rounded-xl p-3 text-center"
+                    style={{ backgroundColor: "rgba(249,115,22,0.1)" }}
+                  >
+                    <div className="text-2xl font-bold" style={{ color: ACCENT_SOFT }}>
+                      {pct(c.pctServing)}
+                    </div>
+                    <div className="text-xs" style={{ color: "var(--muted)" }}>
+                      convert from group → serving
+                    </div>
+                  </div>
+                </div>
+              </Panel>
+            </div>
+
+            <div className="mt-6 text-center text-xs" style={{ color: "var(--muted-2)" }}>
+              Data from Planning Center · built {new Date(data.meta.builtAt).toLocaleString()}
+            </div>
+          </>
+        )}
+        </>
+        )}
+      </div>
+    </main>
+  );
+}

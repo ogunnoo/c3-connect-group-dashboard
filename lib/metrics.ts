@@ -1,0 +1,184 @@
+// Data layer: fetch raw PCO data for Connect Groups, normalize into a snapshot.
+// Each raw dataset is cached independently so TTLs can differ.
+
+import { pcoGet, pcoGetAll, JsonApiResource } from "./pco";
+import { cached, TTL } from "./cache";
+import { mapLimit } from "./concurrency";
+
+export const CONNECT_GROUP_TYPE_ID = "448862";
+export const CAMPUSES = ["Downtown", "Midtown", "Hamilton", "Mexico City"] as const;
+export type Campus = (typeof CAMPUSES)[number];
+
+export interface GroupInfo {
+  id: string;
+  name: string;
+  campus: Campus | null;
+  membersCount: number;
+}
+
+export interface MemberRec {
+  groupId: string;
+  personId: string;
+  joinedAt: string | null;
+  role: string;
+}
+
+// One row per (event, person) with their attendance flag — enables both
+// aggregate attendance % and per-person at-risk analysis.
+export interface AttRow {
+  groupId: string;
+  eventId: string;
+  startsAt: string;
+  personId: string;
+  attended: boolean;
+}
+
+export interface Snapshot {
+  builtAt: number;
+  groups: GroupInfo[];
+  members: MemberRec[];
+  attendance: AttRow[];
+  servingPersonIds: string[];
+}
+
+// --- Groups + campus (from per-group Location tag) ----------------------------
+
+async function fetchGroupsWithCampus(): Promise<GroupInfo[]> {
+  const { data } = await pcoGetAll(
+    `/groups/v2/group_types/${CONNECT_GROUP_TYPE_ID}/groups`
+  );
+  const base = data.map((g) => ({
+    id: g.id,
+    name: g.attributes.name as string,
+    membersCount: (g.attributes.memberships_count as number) ?? 0,
+  }));
+
+  const campuses = await mapLimit(base, 6, async (g) => {
+    const res = await pcoGet(`/groups/v2/groups/${g.id}/tags`);
+    const tags = (Array.isArray(res.data) ? res.data : [res.data]) as JsonApiResource[];
+    const names = tags.map((t) => String(t.attributes?.name ?? "").trim());
+    const match = CAMPUSES.find((c) => names.includes(c));
+    return match ?? null;
+  });
+
+  return base.map((g, i) => ({ ...g, campus: campuses[i] }));
+}
+
+export function getGroups() {
+  return cached<GroupInfo[]>("groups:campus:v1", TTL.long, fetchGroupsWithCampus);
+}
+
+// --- Memberships --------------------------------------------------------------
+
+async function fetchMembers(groupIds: string[]): Promise<MemberRec[]> {
+  const perGroup = await mapLimit(groupIds, 6, async (groupId) => {
+    const { data } = await pcoGetAll(`/groups/v2/groups/${groupId}/memberships`);
+    return data.map((m) => ({
+      groupId,
+      personId: m.relationships?.person?.data?.id as string,
+      joinedAt: (m.attributes.joined_at as string) ?? null,
+      role: (m.attributes.role as string) ?? "member",
+    }));
+  });
+  return perGroup.flat();
+}
+
+// --- Attendance (events with recorded attendance) -----------------------------
+
+async function fetchAttendance(groupIds: string[]): Promise<AttRow[]> {
+  const sinceMs = Date.now() - 200 * 24 * 60 * 60 * 1000; // last ~200 days
+  const perGroup = await mapLimit(groupIds, 5, async (groupId) => {
+    const { data: events } = await pcoGetAll(
+      `/groups/v2/groups/${groupId}/events?order=-starts_at`,
+      { max: 40 }
+    );
+    const past = events.filter((e) => {
+      const ts = Date.parse(e.attributes.starts_at as string);
+      return ts <= Date.now() && ts >= sinceMs;
+    });
+    const recs = await mapLimit(past, 4, async (e) => {
+      const { data: rows } = await pcoGetAll(
+        `/groups/v2/events/${e.id}/attendances`
+      );
+      const startsAt = e.attributes.starts_at as string;
+      return rows
+        .map((r) => {
+          const personId = r.relationships?.person?.data?.id as string | undefined;
+          if (!personId) return null;
+          return {
+            groupId,
+            eventId: e.id,
+            startsAt,
+            personId,
+            attended: r.attributes.attended === true,
+          } as AttRow;
+        })
+        .filter((r): r is AttRow => r !== null);
+    });
+    return recs.flat();
+  });
+  return perGroup.flat();
+}
+
+// --- Serving (scheduled in Services, last 90 days) ----------------------------
+
+async function fetchServingPersonIds(): Promise<string[]> {
+  const after = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: serviceTypes } = await pcoGetAll(`/services/v2/service_types`);
+
+  const ids = new Set<string>();
+  await mapLimit(serviceTypes, 4, async (st) => {
+    const { data: plans } = await pcoGetAll(
+      `/services/v2/service_types/${st.id}/plans?filter=after&after=${after}&order=sort_date`,
+      { max: 60 }
+    );
+    await mapLimit(plans, 4, async (plan) => {
+      const { data: members } = await pcoGetAll(
+        `/services/v2/service_types/${st.id}/plans/${plan.id}/team_members`
+      );
+      for (const m of members) {
+        const status = String(m.attributes.status ?? "");
+        if (status === "D") continue; // declined — didn't serve
+        const pid = m.relationships?.person?.data?.id as string | undefined;
+        if (pid) ids.add(pid);
+      }
+    });
+  });
+  return Array.from(ids);
+}
+
+// --- Snapshot assembly --------------------------------------------------------
+
+export async function getSnapshot(): Promise<{
+  snapshot: Snapshot;
+  stale: boolean;
+}> {
+  const groupsRes = await getGroups();
+  const groupIds = groupsRes.value.map((g) => g.id);
+
+  const [membersRes, attendanceRes, servingRes] = await Promise.all([
+    cached<MemberRec[]>("members:v1", TTL.short, () => fetchMembers(groupIds)),
+    cached<AttRow[]>("attendance:v2", TTL.short, () => fetchAttendance(groupIds)),
+    cached<string[]>("serving:v1", TTL.serving, fetchServingPersonIds),
+  ]);
+
+  return {
+    snapshot: {
+      builtAt: Math.min(
+        groupsRes.storedAt,
+        membersRes.storedAt,
+        attendanceRes.storedAt,
+        servingRes.storedAt
+      ),
+      groups: groupsRes.value,
+      members: membersRes.value,
+      attendance: attendanceRes.value,
+      servingPersonIds: servingRes.value,
+    },
+    stale:
+      groupsRes.stale ||
+      membersRes.stale ||
+      attendanceRes.stale ||
+      servingRes.stale,
+  };
+}

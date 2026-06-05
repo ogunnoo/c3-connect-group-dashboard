@@ -1,0 +1,12 @@
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "18.17.0"
+
+# Netlify's official Next.js runtime — handles App Router, dynamic API routes,
+# and serverless functions. Netlify auto-installs this when it detects Next.js,
+# but declaring it makes the build explicit and reproducible.
+[[plugins]]
+  package = "@netlify/plugin-nextjs"

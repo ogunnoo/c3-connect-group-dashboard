@@ -1,0 +1,10 @@
+node_modules
+.next
+.env
+.env*.local
+.cache
+.netlify
+next-env.d.ts
+tsconfig.tsbuildinfo
+*.log
+.DS_Store
