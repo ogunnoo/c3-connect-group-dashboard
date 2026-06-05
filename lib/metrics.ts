@@ -2,12 +2,22 @@
 // Each raw dataset is cached independently so TTLs can differ.
 
 import { pcoGet, pcoGetAll, JsonApiResource } from "./pco";
-import { cached, TTL } from "./cache";
+import { cached, prewarm, TTL } from "./cache";
 import { mapLimit } from "./concurrency";
 
 export const CONNECT_GROUP_TYPE_ID = "448862";
 export const CAMPUSES = ["Downtown", "Midtown", "Hamilton", "Mexico City"] as const;
 export type Campus = (typeof CAMPUSES)[number];
+
+// Cache keys for the four independent datasets that make up a snapshot.
+// Defined once so the read path (getSnapshot) and the warm path (warmSnapshot)
+// can never drift apart.
+const KEYS = {
+  groups: "groups:campus:v1",
+  members: "members:v1",
+  attendance: "attendance:v2",
+  serving: "serving:v1",
+} as const;
 
 export interface GroupInfo {
   id: string;
@@ -65,7 +75,7 @@ async function fetchGroupsWithCampus(): Promise<GroupInfo[]> {
 }
 
 export function getGroups() {
-  return cached<GroupInfo[]>("groups:campus:v1", TTL.long, fetchGroupsWithCampus);
+  return cached<GroupInfo[]>(KEYS.groups, TTL.long, fetchGroupsWithCampus);
 }
 
 // --- Memberships --------------------------------------------------------------
@@ -157,9 +167,9 @@ export async function getSnapshot(): Promise<{
   const groupIds = groupsRes.value.map((g) => g.id);
 
   const [membersRes, attendanceRes, servingRes] = await Promise.all([
-    cached<MemberRec[]>("members:v1", TTL.short, () => fetchMembers(groupIds)),
-    cached<AttRow[]>("attendance:v2", TTL.short, () => fetchAttendance(groupIds)),
-    cached<string[]>("serving:v1", TTL.serving, fetchServingPersonIds),
+    cached<MemberRec[]>(KEYS.members, TTL.short, () => fetchMembers(groupIds)),
+    cached<AttRow[]>(KEYS.attendance, TTL.short, () => fetchAttendance(groupIds)),
+    cached<string[]>(KEYS.serving, TTL.serving, fetchServingPersonIds),
   ]);
 
   return {
@@ -181,4 +191,23 @@ export async function getSnapshot(): Promise<{
       attendanceRes.stale ||
       servingRes.stale,
   };
+}
+
+// Force-rebuild every dataset that backs a snapshot and persist it to the cache.
+// Called by the scheduled Netlify warmer so live requests always hit a warm
+// cache instead of blocking on the full (~80s) Planning Center fetch.
+//
+// Unlike getSnapshot (which is stale-while-revalidate), this awaits each fetch
+// to completion. Groups is refreshed first because members/attendance need the
+// group IDs.
+export async function warmSnapshot(): Promise<void> {
+  await prewarm(KEYS.groups, fetchGroupsWithCampus);
+  const groupsRes = await getGroups(); // now fresh — returns immediately
+  const groupIds = groupsRes.value.map((g) => g.id);
+
+  await Promise.all([
+    prewarm(KEYS.members, () => fetchMembers(groupIds)),
+    prewarm(KEYS.attendance, () => fetchAttendance(groupIds)),
+    prewarm(KEYS.serving, fetchServingPersonIds),
+  ]);
 }

@@ -9,20 +9,25 @@
 
 import { promises as fs } from "fs";
 import path from "path";
-import os from "os";
 import crypto from "crypto";
+import { getStore, type Store } from "@netlify/blobs";
 
-// Serverless platforms (Netlify, AWS Lambda) ship a read-only filesystem except
-// for the OS temp dir, so write the cache there in production. Locally we keep it
-// in-project (.cache) so it survives restarts and is easy to inspect.
+// Where the cache lives:
+// - On serverless (Netlify), each function instance has its own ephemeral
+//   filesystem that is NOT shared between instances, so a disk cache is cold on
+//   every fresh instance — which means real requests keep blocking on the
+//   (~80s) full Planning Center fetch and hit the function timeout. Instead we
+//   use Netlify Blobs: a site-wide, persistent key/value store shared across
+//   all function instances and the scheduled warmer, so once warm it stays warm.
+// - Locally we keep an in-project .cache/ directory so it survives restarts and
+//   is easy to inspect.
 const onServerless = !!(
   process.env.NETLIFY ||
   process.env.AWS_LAMBDA_FUNCTION_NAME ||
   process.env.LAMBDA_TASK_ROOT
 );
-const CACHE_DIR = onServerless
-  ? path.join(os.tmpdir(), "cgd-cache")
-  : path.join(process.cwd(), ".cache");
+const DISK_CACHE_DIR = path.join(process.cwd(), ".cache");
+const BLOB_STORE_NAME = "cgd-cache";
 
 interface Entry<T> {
   value: T;
@@ -31,14 +36,25 @@ interface Entry<T> {
 
 const inflight = new Map<string, Promise<any>>();
 
-function fileFor(key: string): string {
-  const hash = crypto.createHash("sha1").update(key).digest("hex");
-  return path.join(CACHE_DIR, `${hash}.json`);
+function keyId(key: string): string {
+  return crypto.createHash("sha1").update(key).digest("hex");
+}
+
+let _store: Store | null = null;
+function blobStore(): Store {
+  // Strong consistency so the API route reliably reads what the warmer just
+  // wrote, instead of a globally-cached older value.
+  if (!_store) _store = getStore({ name: BLOB_STORE_NAME, consistency: "strong" });
+  return _store;
 }
 
 async function readEntry<T>(key: string): Promise<Entry<T> | null> {
+  const id = keyId(key);
   try {
-    const raw = await fs.readFile(fileFor(key), "utf8");
+    if (onServerless) {
+      return ((await blobStore().get(id, { type: "json" })) as Entry<T> | null) ?? null;
+    }
+    const raw = await fs.readFile(path.join(DISK_CACHE_DIR, `${id}.json`), "utf8");
     return JSON.parse(raw) as Entry<T>;
   } catch {
     return null;
@@ -46,9 +62,14 @@ async function readEntry<T>(key: string): Promise<Entry<T> | null> {
 }
 
 async function writeEntry<T>(key: string, value: T): Promise<void> {
-  await fs.mkdir(CACHE_DIR, { recursive: true });
+  const id = keyId(key);
   const entry: Entry<T> = { value, storedAt: Date.now() };
-  await fs.writeFile(fileFor(key), JSON.stringify(entry), "utf8");
+  if (onServerless) {
+    await blobStore().setJSON(id, entry);
+    return;
+  }
+  await fs.mkdir(DISK_CACHE_DIR, { recursive: true });
+  await fs.writeFile(path.join(DISK_CACHE_DIR, `${id}.json`), JSON.stringify(entry), "utf8");
 }
 
 function refresh<T>(key: string, loader: () => Promise<T>): Promise<T> {
@@ -80,6 +101,17 @@ export async function cached<T>(
   }
   const value = await refresh(key, loader);
   return { value, storedAt: Date.now(), stale: false };
+}
+
+// Force-rebuild a cache entry, awaiting the loader and the write.
+//
+// `cached()` uses stale-while-revalidate: it returns the stale value
+// immediately and refreshes in the background. That's wrong for the scheduled
+// warmer, which runs in a function that exits as soon as it returns — the
+// background refresh would be killed before it persists. `prewarm` blocks until
+// the fresh value is written, so the warmer actually populates the cache.
+export async function prewarm<T>(key: string, loader: () => Promise<T>): Promise<void> {
+  await refresh(key, loader);
 }
 
 export const TTL = {

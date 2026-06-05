@@ -235,8 +235,30 @@ export default function Dashboard() {
     if (to) params.set("to", to);
     fetch(`/api/metrics?${params.toString()}`)
       .then(async (r) => {
-        if (!r.ok) throw new Error((await r.json()).error ?? `HTTP ${r.status}`);
-        return r.json();
+        // Read the body once as text, then parse defensively. A gateway
+        // timeout (504/502) or other infra error returns a non-JSON or empty
+        // body, so calling r.json() directly would throw the misleading
+        // "Unexpected end of JSON input" and mask the real status.
+        const text = await r.text();
+        let body: any = null;
+        if (text) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            /* non-JSON body (e.g. gateway timeout HTML) — leave body null */
+          }
+        }
+        if (!r.ok) {
+          if (body?.error) throw new Error(body.error);
+          if (r.status === 504 || r.status === 502)
+            throw new Error(
+              `The server took too long to respond (HTTP ${r.status}). The dashboard is still warming up its data — please retry in a moment.`
+            );
+          throw new Error(`Request failed (HTTP ${r.status} ${r.statusText}).`);
+        }
+        if (!body)
+          throw new Error("The server returned an empty response — please retry in a moment.");
+        return body;
       })
       .then((d) => !cancelled && setData(d))
       .catch((e) => !cancelled && setError(e.message))

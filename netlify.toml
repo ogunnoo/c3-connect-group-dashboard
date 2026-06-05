@@ -3,7 +3,12 @@
   publish = ".next"
 
 [build.environment]
-  NODE_VERSION = "18.17.0"
+  NODE_VERSION = "18.19.0"
+
+[functions]
+  directory = "netlify/functions"
+  # Bundle the shared lib/* code (and @netlify/blobs) into each function.
+  node_bundler = "esbuild"
 
 # Netlify's official Next.js runtime — handles App Router, dynamic API routes,
 # and serverless functions. Netlify auto-installs this when it detects Next.js,

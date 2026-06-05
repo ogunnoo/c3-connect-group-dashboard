@@ -46,10 +46,16 @@ Credentials are used server-side only and are never exposed to the browser.
 - `lib/pco.ts` — Planning Center API client (Basic auth, pagination, 429/5xx retry).
 - `lib/metrics.ts` — fetches and normalizes Groups, memberships, attendance, and
   serving data into a snapshot.
-- `lib/cache.ts` — disk-backed stale-while-revalidate cache with tiered TTLs.
-  Writes to the project's `.cache/` locally and to the OS temp dir on serverless.
+- `lib/cache.ts` — stale-while-revalidate cache with tiered TTLs. Locally it
+  writes to the project's `.cache/`; on Netlify it uses **Netlify Blobs** — a
+  site-wide store shared across every function instance, so the cache survives
+  cold starts and new instances (an in-instance temp dir would not).
 - `lib/compute.ts` — pure aggregation: snapshot + filters → dashboard payload.
 - `app/api/metrics/route.ts` — the dynamic API the dashboard fetches from.
+- `netlify/functions/warm.mts` — scheduled (every 10 min) trigger.
+- `netlify/functions/warm-cache-background.mts` — background function (15-min
+  budget) that runs the full Planning Center fetch and writes it to Blobs, so
+  live requests always hit a warm cache instead of blocking on the ~80s build.
 
 ## Deploying to Netlify
 
@@ -61,11 +67,27 @@ Credentials are used server-side only and are never exposed to the browser.
    - `PCO_APP_ID`
    - `PCO_SECRET`
 5. Deploy.
+6. **Warm the cache once** right after the first deploy (it then stays warm via
+   the scheduled function):
+   ```bash
+   curl -X POST https://<your-site>.netlify.app/.netlify/functions/warm-cache-background
+   ```
 
-> **First-load note:** the first request after a cold start fetches a fair amount
-> of data from Planning Center, which can take several seconds. Once the cache is
-> warm, the stale-while-revalidate layer keeps responses fast. If you hit function
-> timeout limits on a cold start, retry — the in-progress fetch populates the cache.
+### Cache warming
+
+The full Planning Center fetch takes ~80s — far longer than a serverless
+function's request timeout. To keep the dashboard fast and avoid timeouts:
+
+- The cache lives in **Netlify Blobs**, shared across all function instances.
+- A **scheduled function** (`warm`, every 10 min) triggers a **background
+  function** (`warm-cache-background`, 15-min budget) that rebuilds the cache.
+- Live `/api/metrics` requests only ever read the warm Blobs cache, so they
+  return in well under a second.
+
+> **First-load note:** if a request lands before the cache has been warmed (e.g.
+> immediately after the very first deploy, before you run the curl above or the
+> scheduler fires), it may hit the function timeout. The UI shows a "still
+> warming up — retry in a moment" message; retry once the warmer has run.
 
 ## License
 

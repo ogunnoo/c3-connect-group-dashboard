@@ -50,7 +50,18 @@ async function getOnce(path: string): Promise<JsonApiResponse> {
       const body = await res.text();
       throw new Error(`PCO ${res.status} on ${url}: ${body.slice(0, 200)}`);
     }
-    return (await res.json()) as JsonApiResponse;
+    // Parse defensively: an empty 2xx/204 body would make res.json() throw the
+    // opaque "Unexpected end of JSON input". Treat empty as no data, and give a
+    // useful message if PCO ever returns malformed JSON.
+    const text = await res.text();
+    if (!text) return { data: [] };
+    try {
+      return JSON.parse(text) as JsonApiResponse;
+    } catch {
+      throw new Error(
+        `PCO returned non-JSON (HTTP ${res.status}) on ${url}: ${text.slice(0, 200)}`
+      );
+    }
   }
   throw new Error(`PCO request failed after retries: ${url}`);
 }
