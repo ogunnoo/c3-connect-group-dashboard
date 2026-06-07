@@ -56,6 +56,26 @@ type Payload = {
     byCampus: { campus: string; atRisk: number; tracked: number }[];
     topGroups: { groupId: string; name: string; atRisk: number; tracked: number }[];
   };
+  applications: {
+    pendingTotal: number;
+    pendingToday: number;
+    avgAcceptanceHours: number | null;
+    medianAcceptanceHours: number | null;
+    within24hPct: number | null;
+    acceptanceSampleSize: number;
+    expectedAcceptanceHours: number;
+    approvedTotal: number;
+    rejectedTotal: number;
+    decidedTotal: number;
+    pending: {
+      personName: string;
+      groupId: string;
+      groupName: string;
+      campus: string | null;
+      appliedAt: string;
+      leaders: string[];
+    }[];
+  };
 };
 
 const ACCENT = "#f97316";
@@ -88,6 +108,31 @@ const atRiskStatus = (p: number): Status =>
 
 const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
 const num = (n: number) => Math.round(n).toLocaleString();
+
+// Time-to-acceptance vs. the target turnaround: green at/under target, amber up
+// to 2x, red beyond.
+const acceptanceSpeedStatus = (hours: number, target: number): Status =>
+  hours <= target ? "good" : hours <= target * 2 ? "warn" : "bad";
+
+// Compact human duration from a number of hours.
+const fmtHours = (hours: number | null): string => {
+  if (hours === null) return "—";
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`;
+  if (hours < 48) return `${hours.toFixed(1)} hrs`;
+  return `${(hours / 24).toFixed(1)} days`;
+};
+
+// Human-readable wait time since an ISO timestamp.
+const waitingSince = (iso: string): string => {
+  const ms = Date.now() - Date.parse(iso);
+  if (Number.isNaN(ms)) return "—";
+  const days = Math.floor(ms / 86400000);
+  if (days < 1) {
+    const hours = Math.max(1, Math.floor(ms / 3600000));
+    return `${hours} hr${hours === 1 ? "" : "s"}`;
+  }
+  return `${days} day${days === 1 ? "" : "s"}`;
+};
 
 function Delta({ value, suffix }: { value: number | null; suffix?: string }) {
   if (value === null) return null;
@@ -215,8 +260,81 @@ function Panel({
   );
 }
 
+// Semicircular gauge for "time to acceptance" vs. a target. The arc fills from
+// 0 to the value on a 0…(2×target) scale, colored by status, with a tick at the
+// target and the headline value in the center.
+function Gauge({
+  hours,
+  target,
+  within24hPct,
+  sampleSize,
+  status,
+}: {
+  hours: number | null;
+  target: number;
+  within24hPct: number | null;
+  sampleSize: number;
+  status?: Status;
+}) {
+  const max = Math.max(target * 2, 1);
+  const frac = hours === null ? 0 : Math.min(Math.max(hours / max, 0), 1);
+  const color = status ? STATUS[status] : ACCENT;
+  const W = 260,
+    H = 156,
+    cx = W / 2,
+    cy = 132,
+    r = 100,
+    sw = 18;
+  const polar = (deg: number) => {
+    const a = (deg * Math.PI) / 180;
+    return [cx + r * Math.cos(a), cy - r * Math.sin(a)] as const;
+  };
+  // Arc from fraction f0 to f1 along the top semicircle (180°→0°).
+  const arc = (f0: number, f1: number) => {
+    const [sx, sy] = polar(180 - 180 * f0);
+    const [ex, ey] = polar(180 - 180 * f1);
+    return `M ${sx} ${sy} A ${r} ${r} 0 0 1 ${ex} ${ey}`;
+  };
+  const targetF = Math.min(target / max, 1);
+  const ta = ((180 - 180 * targetF) * Math.PI) / 180;
+  const ri = r - sw / 2 - 3,
+    ro = r + sw / 2 + 3;
+  const tick = {
+    x1: cx + ri * Math.cos(ta),
+    y1: cy - ri * Math.sin(ta),
+    x2: cx + ro * Math.cos(ta),
+    y2: cy - ro * Math.sin(ta),
+  };
+  return (
+    <div className="flex flex-col items-center">
+      <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ maxWidth: W }}>
+        <path d={arc(0, 1)} fill="none" stroke="var(--panel-2)" strokeWidth={sw} strokeLinecap="round" />
+        {frac > 0 && (
+          <path d={arc(0, frac)} fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" />
+        )}
+        <line x1={tick.x1} y1={tick.y1} x2={tick.x2} y2={tick.y2} stroke="var(--text)" strokeWidth={2} />
+        <text x={cx} y={cy - 24} textAnchor="middle" style={{ fontSize: 30, fontWeight: 700, fill: "var(--text)" }}>
+          {fmtHours(hours)}
+        </text>
+        <text x={cx} y={cy - 4} textAnchor="middle" style={{ fontSize: 12, fill: "var(--muted)" }}>
+          {within24hPct === null ? `${num(sampleSize)} accepted` : `${pct(within24hPct)} within 24 hrs`}
+        </text>
+        <text x={polar(180)[0]} y={cy + 16} textAnchor="middle" style={{ fontSize: 10, fill: "var(--muted-2)" }}>
+          0
+        </text>
+        <text x={polar(0)[0]} y={cy + 16} textAnchor="middle" style={{ fontSize: 10, fill: "var(--muted-2)" }}>
+          {max}h
+        </text>
+      </svg>
+      <div className="mt-1 flex items-center gap-1.5 text-xs" style={{ color: "var(--muted)" }}>
+        <span style={{ color }}>●</span> Target ≤ {target} hrs
+      </div>
+    </div>
+  );
+}
+
 export default function Dashboard() {
-  const [view, setView] = useState<"home" | "overview">("home");
+  const [view, setView] = useState<"home" | "overview" | "applications">("home");
   const [campus, setCampus] = useState<(typeof CAMPUSES)[number]>("all");
   const [gran, setGran] = useState<(typeof GRANS)[number]>("weekly");
   const [from, setFrom] = useState<string>("");
@@ -368,7 +486,7 @@ export default function Dashboard() {
           className="mt-6 flex items-center gap-6"
           style={{ borderBottom: "1px solid var(--border)" }}
         >
-          {(["home", "overview"] as const).map((v) => {
+          {(["home", "overview", "applications"] as const).map((v) => {
             const active = view === v;
             return (
               <button
@@ -873,6 +991,130 @@ export default function Dashboard() {
             </div>
           </>
         )}
+        </>
+        )}
+
+        {/* Applications view */}
+        {view === "applications" && (
+        <>
+        <div className="mt-7 flex flex-wrap items-center gap-3">
+          <span className="eyebrow mr-1">Filter by</span>
+          <div className="relative">
+            <select
+              value={campus}
+              onChange={(e) => setCampus(e.target.value as any)}
+              className="field appearance-none py-2 pl-3 pr-9 text-sm font-medium focus:outline-none"
+            >
+              {CAMPUSES.map((cmp) => (
+                <option key={cmp} value={cmp}>
+                  {cmp === "all" ? "All campuses" : cmp}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs" style={{ color: "var(--muted)" }}>▾</span>
+          </div>
+        </div>
+
+        {loading && (
+          <div className="mt-10 text-center" style={{ color: "var(--muted)" }}>
+            Loading from Planning Center… first load can take a moment while the cache warms.
+          </div>
+        )}
+        {error && (
+          <div
+            className="mt-10 rounded-xl p-4"
+            style={{ backgroundColor: "rgba(251,113,133,0.1)", color: "var(--bad)", border: "1px solid rgba(251,113,133,0.25)" }}
+          >
+            Error: {error}
+          </div>
+        )}
+
+        {data && (() => {
+          const a = data.applications;
+          const accStatus =
+            a.avgAcceptanceHours === null
+              ? undefined
+              : acceptanceSpeedStatus(a.avgAcceptanceHours, a.expectedAcceptanceHours);
+          return (
+            <>
+              {/* Pending count + acceptance-speed gauge */}
+              <div className="mt-6 grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-2">
+                <Kpi
+                  label="Pending applications"
+                  value={num(a.pendingTotal)}
+                  sub={`${a.pendingToday} received today`}
+                  primary
+                />
+                <Panel title="Avg time to acceptance" hint="apply → accepted">
+                  <Gauge
+                    hours={a.avgAcceptanceHours}
+                    target={a.expectedAcceptanceHours}
+                    within24hPct={a.within24hPct}
+                    sampleSize={a.acceptanceSampleSize}
+                    status={accStatus}
+                  />
+                </Panel>
+              </div>
+
+              {/* Pending sign-ups table */}
+              <div className="mt-4">
+                <Panel title="Connect groups with pending sign-ups" hint="longest waiting first">
+                  {a.pending.length === 0 ? (
+                    <div className="py-8 text-center text-sm" style={{ color: "var(--muted)" }}>
+                      No pending applications{campus !== "all" ? ` for ${campus}` : ""}.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="text-left" style={{ borderBottom: "1px solid var(--border)" }}>
+                            <th className="pb-2 pr-4 font-semibold" style={{ color: "var(--muted-2)" }}>Person waiting</th>
+                            <th className="pb-2 pr-4 font-semibold" style={{ color: "var(--muted-2)" }}>Connect group</th>
+                            <th className="pb-2 pr-4 font-semibold" style={{ color: "var(--muted-2)" }}>Waiting</th>
+                            <th className="pb-2 font-semibold" style={{ color: "var(--muted-2)" }}>Leader(s)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {a.pending.map((p, i) => {
+                            const days = Math.floor((Date.now() - Date.parse(p.appliedAt)) / 86400000);
+                            const stale = days >= 14;
+                            return (
+                              <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
+                                <td className="py-2.5 pr-4 font-medium" style={{ color: "var(--text)" }}>
+                                  {p.personName}
+                                </td>
+                                <td className="py-2.5 pr-4" style={{ color: "var(--muted)" }}>
+                                  {p.groupName}
+                                  {campus === "all" && p.campus ? (
+                                    <span style={{ color: "var(--muted-2)" }}> · {p.campus}</span>
+                                  ) : null}
+                                </td>
+                                <td
+                                  className="py-2.5 pr-4 whitespace-nowrap font-medium"
+                                  style={{ color: stale ? STATUS.warn : "var(--text)" }}
+                                >
+                                  {stale ? "⚠ " : ""}
+                                  {waitingSince(p.appliedAt)}
+                                </td>
+                                <td className="py-2.5" style={{ color: "var(--muted)" }}>
+                                  {p.leaders.length ? p.leaders.join(", ") : "—"}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </Panel>
+              </div>
+
+              <div className="mt-6 text-center text-xs" style={{ color: "var(--muted-2)" }}>
+                Data from Planning Center · built {new Date(data.meta.builtAt).toLocaleString()}
+              </div>
+            </>
+          );
+        })()}
         </>
         )}
       </div>

@@ -14,9 +14,10 @@ export type Campus = (typeof CAMPUSES)[number];
 // can never drift apart.
 const KEYS = {
   groups: "groups:campus:v1",
-  members: "members:v1",
+  members: "members:v2", // v2: now carries person display name
   attendance: "attendance:v2",
   serving: "serving:v1",
+  applications: "applications:v1",
 } as const;
 
 export interface GroupInfo {
@@ -29,8 +30,18 @@ export interface GroupInfo {
 export interface MemberRec {
   groupId: string;
   personId: string;
+  name: string;
   joinedAt: string | null;
   role: string;
+}
+
+// A request to join a group. status is "pending" | "approved" | "rejected".
+export interface ApplicationRec {
+  groupId: string;
+  personId: string;
+  personName: string;
+  appliedAt: string | null;
+  status: string;
 }
 
 // One row per (event, person) with their attendance flag — enables both
@@ -49,6 +60,18 @@ export interface Snapshot {
   members: MemberRec[];
   attendance: AttRow[];
   servingPersonIds: string[];
+  applications: ApplicationRec[];
+}
+
+// Build an id -> "First Last" map from JSON:API `included` Person resources.
+function personNames(included: JsonApiResource[]): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const inc of included) {
+    if (inc.type !== "Person") continue;
+    const a = inc.attributes ?? {};
+    names.set(inc.id, [a.first_name, a.last_name].filter(Boolean).join(" ").trim());
+  }
+  return names;
 }
 
 // --- Groups + campus (from per-group Location tag) ----------------------------
@@ -82,13 +105,42 @@ export function getGroups() {
 
 async function fetchMembers(groupIds: string[]): Promise<MemberRec[]> {
   const perGroup = await mapLimit(groupIds, 6, async (groupId) => {
-    const { data } = await pcoGetAll(`/groups/v2/groups/${groupId}/memberships`);
-    return data.map((m) => ({
-      groupId,
-      personId: m.relationships?.person?.data?.id as string,
-      joinedAt: (m.attributes.joined_at as string) ?? null,
-      role: (m.attributes.role as string) ?? "member",
-    }));
+    const { data, included } = await pcoGetAll(
+      `/groups/v2/groups/${groupId}/memberships?include=person`
+    );
+    const names = personNames(included);
+    return data.map((m) => {
+      const personId = m.relationships?.person?.data?.id as string;
+      return {
+        groupId,
+        personId,
+        name: names.get(personId) ?? "",
+        joinedAt: (m.attributes.joined_at as string) ?? null,
+        role: (m.attributes.role as string) ?? "member",
+      };
+    });
+  });
+  return perGroup.flat();
+}
+
+// --- Applications (pending / approved / rejected join requests) ----------------
+
+async function fetchApplications(groupIds: string[]): Promise<ApplicationRec[]> {
+  const perGroup = await mapLimit(groupIds, 6, async (groupId) => {
+    const { data, included } = await pcoGetAll(
+      `/groups/v2/groups/${groupId}/applications?include=person`
+    );
+    const names = personNames(included);
+    return data.map((ap) => {
+      const personId = ap.relationships?.person?.data?.id as string;
+      return {
+        groupId,
+        personId,
+        personName: names.get(personId) ?? "",
+        appliedAt: (ap.attributes.applied_at as string) ?? null,
+        status: (ap.attributes.status as string) ?? "",
+      };
+    });
   });
   return perGroup.flat();
 }
@@ -166,10 +218,13 @@ export async function getSnapshot(): Promise<{
   const groupsRes = await getGroups();
   const groupIds = groupsRes.value.map((g) => g.id);
 
-  const [membersRes, attendanceRes, servingRes] = await Promise.all([
+  const [membersRes, attendanceRes, servingRes, applicationsRes] = await Promise.all([
     cached<MemberRec[]>(KEYS.members, TTL.short, () => fetchMembers(groupIds)),
     cached<AttRow[]>(KEYS.attendance, TTL.short, () => fetchAttendance(groupIds)),
     cached<string[]>(KEYS.serving, TTL.serving, fetchServingPersonIds),
+    cached<ApplicationRec[]>(KEYS.applications, TTL.short, () =>
+      fetchApplications(groupIds)
+    ),
   ]);
 
   return {
@@ -178,18 +233,21 @@ export async function getSnapshot(): Promise<{
         groupsRes.storedAt,
         membersRes.storedAt,
         attendanceRes.storedAt,
-        servingRes.storedAt
+        servingRes.storedAt,
+        applicationsRes.storedAt
       ),
       groups: groupsRes.value,
       members: membersRes.value,
       attendance: attendanceRes.value,
       servingPersonIds: servingRes.value,
+      applications: applicationsRes.value,
     },
     stale:
       groupsRes.stale ||
       membersRes.stale ||
       attendanceRes.stale ||
-      servingRes.stale,
+      servingRes.stale ||
+      applicationsRes.stale,
   };
 }
 
@@ -209,5 +267,6 @@ export async function warmSnapshot(): Promise<void> {
     prewarm(KEYS.members, () => fetchMembers(groupIds)),
     prewarm(KEYS.attendance, () => fetchAttendance(groupIds)),
     prewarm(KEYS.serving, fetchServingPersonIds),
+    prewarm(KEYS.applications, () => fetchApplications(groupIds)),
   ]);
 }

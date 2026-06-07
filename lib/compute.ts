@@ -3,7 +3,8 @@
 import { Snapshot, Campus, CAMPUSES, AttRow } from "./metrics";
 
 export type Granularity = "daily" | "weekly" | "monthly";
-export interface DateRange {
+
+export interface PeriodFilter {
   from?: number; // epoch ms, inclusive
   to?: number; // epoch ms, exclusive
 }
@@ -11,6 +12,9 @@ export interface DateRange {
 const DAY = 24 * 60 * 60 * 1000;
 const AT_RISK_THRESHOLD = 0.4; // attended < 40% of tracked gatherings
 const AT_RISK_MIN_GATHERINGS = 2;
+// Goal turnaround for accepting an applicant into a group: applicants should be
+// welcomed within a day of requesting to join.
+const EXPECTED_ACCEPTANCE_HOURS = 24;
 
 function bucketKey(iso: string, g: Granularity): string {
   const d = new Date(iso);
@@ -31,10 +35,16 @@ function windowDays(g: Granularity): number {
   return g === "daily" ? 1 : g === "weekly" ? 7 : 30;
 }
 
-const inRange = (iso: string, r: DateRange): boolean => {
+// A bucket key is either YYYY-MM (monthly) or YYYY-MM-DD (daily/weekly).
+// Normalize the monthly form to a parseable date.
+const bucketDateIso = (k: string): string => (k.length === 7 ? `${k}-01` : k);
+
+// Does a timestamp fall within the active date-range filter?
+const matchesPeriod = (iso: string, f: PeriodFilter): boolean => {
   const t = Date.parse(iso);
-  if (r.from !== undefined && t < r.from) return false;
-  if (r.to !== undefined && t >= r.to) return false;
+  if (Number.isNaN(t)) return false;
+  if (f.from !== undefined && t < f.from) return false;
+  if (f.to !== undefined && t >= f.to) return false;
   return true;
 };
 
@@ -71,13 +81,34 @@ export interface DashboardPayload {
     byCampus: { campus: string; atRisk: number; tracked: number }[];
     topGroups: { groupId: string; name: string; atRisk: number; tracked: number }[];
   };
+  applications: {
+    pendingTotal: number;
+    pendingToday: number;
+    // Time-to-acceptance: hours between applying and being added as a member.
+    avgAcceptanceHours: number | null;
+    medianAcceptanceHours: number | null;
+    within24hPct: number | null;
+    acceptanceSampleSize: number;
+    expectedAcceptanceHours: number;
+    approvedTotal: number;
+    rejectedTotal: number;
+    decidedTotal: number;
+    pending: {
+      personName: string;
+      groupId: string;
+      groupName: string;
+      campus: string | null;
+      appliedAt: string;
+      leaders: string[];
+    }[];
+  };
 }
 
 export function computeDashboard(
   snapshot: Snapshot,
   campus: Campus | "all",
   granularity: Granularity,
-  range: DateRange,
+  filter: PeriodFilter,
   stale: boolean
 ): DashboardPayload {
   const groups =
@@ -96,7 +127,10 @@ export function computeDashboard(
   for (const pid of uniquePeople) if (servingSet.has(pid)) servingCount++;
   const pctServing = totalMembers ? servingCount / totalMembers : 0;
 
-  // --- Signup trend + cumulative (cumulative is full-history, sliced to range) -
+  // --- Signup trend + cumulative --------------------------------------------
+  // Cumulative accumulates only over the buckets that pass the period filter, so
+  // it starts at zero within the current selection (e.g. a season reads as
+  // "signups accumulated during this season", not an all-time running total).
   const joinsAll = members
     .filter((m) => m.joinedAt)
     .map((m) => m.joinedAt as string)
@@ -109,18 +143,18 @@ export function computeDashboard(
   const trend: { bucket: string; signups: number; cumulative: number }[] = [];
   let running = 0;
   for (const k of Array.from(signupByBucket.keys()).sort()) {
+    if (!matchesPeriod(bucketDateIso(k), filter)) continue;
     const signups = signupByBucket.get(k)!;
     running += signups;
-    // Slice display to range by bucket start date.
-    if (inRange(k, range)) trend.push({ bucket: k, signups, cumulative: running });
+    trend.push({ bucket: k, signups, cumulative: running });
   }
 
   // --- Signups this period vs previous --------------------------------------
   let signupsThisPeriod: number;
   let signupsDeltaPct: number | null;
-  if (range.from !== undefined || range.to !== undefined) {
-    const to = range.to ?? Date.now();
-    const from = range.from ?? to - 30 * DAY;
+  if (filter.from !== undefined || filter.to !== undefined) {
+    const to = filter.to ?? Date.now();
+    const from = filter.from ?? to - 30 * DAY;
     const span = to - from;
     const inSpan = (iso: string, a: number, b: number) => {
       const t = Date.parse(iso);
@@ -141,8 +175,8 @@ export function computeDashboard(
     signupsDeltaPct = prev ? (signupsThisPeriod - prev) / prev : null;
   }
 
-  // --- Attendance (derived from per-person rows, range-filtered) -------------
-  const attendance = attendanceAll.filter((a) => inRange(a.startsAt, range));
+  // --- Attendance (derived from per-person rows, period-filtered) -----------
+  const attendance = attendanceAll.filter((a) => matchesPeriod(a.startsAt, filter));
 
   // Per-event aggregates.
   const eventAgg = new Map<string, { present: number; total: number; startsAt: string; groupId: string }>();
@@ -269,13 +303,79 @@ export function computeDashboard(
 
   const avgGroupSize = groups.length ? totalMembers / groups.length : 0;
 
+  // --- Applications / pending sign-ups (campus-filtered) --------------------
+  const apps = snapshot.applications.filter((a) => groupIds.has(a.groupId));
+  const approvedTotal = apps.filter((a) => a.status === "approved").length;
+  const rejectedTotal = apps.filter((a) => a.status === "rejected").length;
+  const decidedTotal = approvedTotal + rejectedTotal;
+
+  // Time-to-acceptance: an approved application becomes a membership, so the
+  // member's joined_at is when they were accepted. Match on (group, person)
+  // and measure the gap from applied_at.
+  const HOUR = 60 * 60 * 1000;
+  const joinByGroupPerson = new Map<string, string>();
+  for (const m of members) {
+    if (m.joinedAt) joinByGroupPerson.set(`${m.groupId}:${m.personId}`, m.joinedAt);
+  }
+  const acceptHours: number[] = [];
+  for (const a of apps) {
+    if (a.status !== "approved" || !a.appliedAt) continue;
+    const joined = joinByGroupPerson.get(`${a.groupId}:${a.personId}`);
+    if (!joined) continue;
+    const delta = Date.parse(joined) - Date.parse(a.appliedAt);
+    if (delta >= 0) acceptHours.push(delta / HOUR);
+  }
+  acceptHours.sort((x, y) => x - y);
+  const acceptanceSampleSize = acceptHours.length;
+  const avgAcceptanceHours = acceptanceSampleSize
+    ? acceptHours.reduce((s, x) => s + x, 0) / acceptanceSampleSize
+    : null;
+  const medianAcceptanceHours = acceptanceSampleSize
+    ? acceptHours[Math.floor((acceptanceSampleSize - 1) * 0.5)]
+    : null;
+  const within24hPct = acceptanceSampleSize
+    ? acceptHours.filter((h) => h <= 24).length / acceptanceSampleSize
+    : null;
+
+  const groupNameById = new Map(groups.map((g) => [g.id, g.name]));
+  const groupCampusById = new Map(groups.map((g) => [g.id, g.campus]));
+  const leadersByGroup = new Map<string, string[]>();
+  for (const m of members) {
+    if (m.role !== "leader" || !m.name) continue;
+    const list = leadersByGroup.get(m.groupId) ?? [];
+    list.push(m.name);
+    leadersByGroup.set(m.groupId, list);
+  }
+
+  const todayStart = new Date();
+  todayStart.setUTCHours(0, 0, 0, 0);
+  const todayStartMs = todayStart.getTime();
+
+  const pendingApps = apps.filter((a) => a.status === "pending" && a.appliedAt);
+  const pending = pendingApps
+    .map((a) => ({
+      personName: a.personName || "Unknown",
+      groupId: a.groupId,
+      groupName: groupNameById.get(a.groupId) ?? a.groupId,
+      campus: groupCampusById.get(a.groupId) ?? null,
+      appliedAt: a.appliedAt as string,
+      leaders: leadersByGroup.get(a.groupId) ?? [],
+    }))
+    // Longest-waiting first so the most urgent reviews surface at the top.
+    .sort((x, y) => Date.parse(x.appliedAt) - Date.parse(y.appliedAt));
+
+  const pendingTotal = pending.length;
+  const pendingToday = pendingApps.filter(
+    (a) => Date.parse(a.appliedAt as string) >= todayStartMs
+  ).length;
+
   return {
     meta: {
       campus,
       granularity,
       builtAt: snapshot.builtAt,
       stale,
-      range: { from: range.from ?? null, to: range.to ?? null },
+      range: { from: filter.from ?? null, to: filter.to ?? null },
     },
     cards: {
       totalMembers,
@@ -301,6 +401,19 @@ export function computeDashboard(
       atRiskPct,
       byCampus: atRiskByCampus,
       topGroups: atRiskTopGroups,
+    },
+    applications: {
+      pendingTotal,
+      pendingToday,
+      avgAcceptanceHours,
+      medianAcceptanceHours,
+      within24hPct,
+      acceptanceSampleSize,
+      expectedAcceptanceHours: EXPECTED_ACCEPTANCE_HOURS,
+      approvedTotal,
+      rejectedTotal,
+      decidedTotal,
+      pending,
     },
   };
 }

@@ -33,7 +33,13 @@ export async function GET(req: NextRequest) {
 
   try {
     const { snapshot, stale } = await getSnapshot();
-    const payload = computeDashboard(snapshot, campus, granularity, { from, to }, stale);
+    const payload = computeDashboard(
+      snapshot,
+      campus,
+      granularity,
+      { from, to },
+      stale
+    );
     return NextResponse.json(payload);
   } catch (err: any) {
     return NextResponse.json(
