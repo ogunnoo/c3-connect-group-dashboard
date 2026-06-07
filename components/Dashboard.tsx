@@ -542,7 +542,7 @@ export default function Dashboard() {
             )}
 
             {c && data && (
-              <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
                 <button
                   onClick={() => setView("overview")}
                   className="panel p-6 text-left transition-transform hover:-translate-y-0.5"
@@ -602,6 +602,37 @@ export default function Dashboard() {
                     style={{ color: "var(--accent)" }}
                   >
                     Open Overview →
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setView("applications")}
+                  className="panel p-6 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <p className="eyebrow">Applications</p>
+                  <div className="mt-4 flex items-end gap-4 sm:gap-6">
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: "var(--text)" }}>
+                        {num(data.applications.pendingTotal)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        pending ({num(data.applications.pendingToday)} today)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="kpi-number text-3xl sm:text-4xl" style={{ color: ACCENT_SOFT }}>
+                        {fmtHours(data.applications.avgAcceptanceHours)}
+                      </div>
+                      <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                        avg to accept
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="mt-5 inline-block text-sm font-semibold"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    Open Applications →
                   </span>
                 </button>
               </div>
