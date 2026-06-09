@@ -76,6 +76,16 @@ type Payload = {
       leaders: string[];
     }[];
   };
+  neverAttended: {
+    total: number;
+    byGroup: {
+      groupId: string;
+      groupName: string;
+      campus: string | null;
+      count: number;
+      leaders: string[];
+    }[];
+  };
 };
 
 const ACCENT = "#f97316";
@@ -334,7 +344,9 @@ function Gauge({
 }
 
 export default function Dashboard() {
-  const [view, setView] = useState<"home" | "overview" | "applications">("home");
+  const [view, setView] = useState<
+    "home" | "overview" | "applications" | "attendance"
+  >("home");
   const [campus, setCampus] = useState<(typeof CAMPUSES)[number]>("all");
   const [gran, setGran] = useState<(typeof GRANS)[number]>("weekly");
   const [from, setFrom] = useState<string>("");
@@ -486,7 +498,7 @@ export default function Dashboard() {
           className="mt-6 flex items-center gap-6"
           style={{ borderBottom: "1px solid var(--border)" }}
         >
-          {(["home", "overview", "applications"] as const).map((v) => {
+          {(["home", "overview", "applications", "attendance"] as const).map((v) => {
             const active = view === v;
             return (
               <button
@@ -1133,6 +1145,124 @@ export default function Dashboard() {
                               </tr>
                             );
                           })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </Panel>
+              </div>
+
+              <div className="mt-6 text-center text-xs" style={{ color: "var(--muted-2)" }}>
+                Data from Planning Center · built {new Date(data.meta.builtAt).toLocaleString()}
+              </div>
+            </>
+          );
+        })()}
+        </>
+        )}
+
+        {/* Attendance view */}
+        {view === "attendance" && (
+        <>
+        <div className="mt-7 flex flex-wrap items-center gap-3">
+          <span className="eyebrow mr-1">Filter by</span>
+          <div className="relative">
+            <select
+              value={campus}
+              onChange={(e) => setCampus(e.target.value as any)}
+              className="field appearance-none py-2 pl-3 pr-9 text-sm font-medium focus:outline-none"
+            >
+              {CAMPUSES.map((cmp) => (
+                <option key={cmp} value={cmp}>
+                  {cmp === "all" ? "All campuses" : cmp}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs" style={{ color: "var(--muted)" }}>▾</span>
+          </div>
+        </div>
+
+        {loading && (
+          <div className="mt-10 text-center" style={{ color: "var(--muted)" }}>
+            Loading from Planning Center… first load can take a moment while the cache warms.
+          </div>
+        )}
+        {error && (
+          <div
+            className="mt-10 rounded-xl p-4"
+            style={{ backgroundColor: "rgba(251,113,133,0.1)", color: "var(--bad)", border: "1px solid rgba(251,113,133,0.25)" }}
+          >
+            Error: {error}
+          </div>
+        )}
+
+        {data && (() => {
+          const na = data.neverAttended;
+          return (
+            <>
+              <div className="mt-6 grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3">
+                <Kpi
+                  label="Never attended"
+                  value={num(na.total)}
+                  sub="unique people, no recorded attendance"
+                  primary
+                />
+                <Kpi
+                  label="Groups affected"
+                  value={num(na.byGroup.length)}
+                  dot={ACCENT}
+                  sub={`of ${num(data.cards.totalGroups)} groups`}
+                />
+                <Kpi
+                  label="People in groups"
+                  value={num(data.cards.totalMembers)}
+                  sub={`${pct(data.cards.totalMembers ? na.total / data.cards.totalMembers : 0)} never attended`}
+                />
+              </div>
+
+              {lowCoverage && (
+                <div
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs"
+                  style={{ backgroundColor: "rgba(251,191,36,0.12)", color: AMBER }}
+                >
+                  ⚠ Only {pct(data.cards.attendanceCoverage)} of groups log attendance, so
+                  this likely overstates non-attendance.
+                </div>
+              )}
+
+              <div className="mt-4">
+                <Panel title="Never attended by connect group" hint="most non-attenders first">
+                  {na.byGroup.length === 0 ? (
+                    <div className="py-8 text-center text-sm" style={{ color: "var(--muted)" }}>
+                      Everyone has a recorded attendance{campus !== "all" ? ` in ${campus}` : ""}.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="text-left" style={{ borderBottom: "1px solid var(--border)" }}>
+                            <th className="pb-2 pr-4 font-semibold" style={{ color: "var(--muted-2)" }}>Connect group</th>
+                            <th className="pb-2 pr-4 font-semibold" style={{ color: "var(--muted-2)" }}>Never attended</th>
+                            <th className="pb-2 font-semibold" style={{ color: "var(--muted-2)" }}>Leader(s)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {na.byGroup.map((g) => (
+                            <tr key={g.groupId} style={{ borderBottom: "1px solid var(--border)" }}>
+                              <td className="py-2.5 pr-4 font-medium" style={{ color: "var(--text)" }}>
+                                {g.groupName}
+                                {campus === "all" && g.campus ? (
+                                  <span style={{ color: "var(--muted-2)" }}> · {g.campus}</span>
+                                ) : null}
+                              </td>
+                              <td className="py-2.5 pr-4 font-semibold" style={{ color: ACCENT_SOFT }}>
+                                {num(g.count)}
+                              </td>
+                              <td className="py-2.5" style={{ color: "var(--muted)" }}>
+                                {g.leaders.length ? g.leaders.join(", ") : "—"}
+                              </td>
+                            </tr>
+                          ))}
                         </tbody>
                       </table>
                     </div>

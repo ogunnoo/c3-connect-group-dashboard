@@ -102,6 +102,16 @@ export interface DashboardPayload {
       leaders: string[];
     }[];
   };
+  neverAttended: {
+    total: number;
+    byGroup: {
+      groupId: string;
+      groupName: string;
+      campus: string | null;
+      count: number;
+      leaders: string[];
+    }[];
+  };
 }
 
 export function computeDashboard(
@@ -369,6 +379,34 @@ export function computeDashboard(
     (a) => Date.parse(a.appliedAt as string) >= todayStartMs
   ).length;
 
+  // --- Never attended (unique people with no recorded attendance) -----------
+  // "Attended" is global: showing up to any connect group counts, so a person
+  // active in one group isn't flagged as a no-show in another. Membership rows
+  // are already campus-filtered, so the headline total is the unique
+  // never-attended people in the selection, de-duped across groups.
+  const attendedPersonIds = new Set<string>();
+  for (const a of snapshot.attendance) if (a.attended) attendedPersonIds.add(a.personId);
+
+  const neverByGroup = new Map<string, Set<string>>();
+  const neverUnique = new Set<string>();
+  for (const m of members) {
+    if (!m.personId || attendedPersonIds.has(m.personId)) continue;
+    neverUnique.add(m.personId);
+    const set = neverByGroup.get(m.groupId) ?? new Set<string>();
+    set.add(m.personId);
+    neverByGroup.set(m.groupId, set);
+  }
+  const neverAttendedByGroup = groups
+    .map((g) => ({
+      groupId: g.id,
+      groupName: g.name,
+      campus: g.campus,
+      count: neverByGroup.get(g.id)?.size ?? 0,
+      leaders: leadersByGroup.get(g.id) ?? [],
+    }))
+    .filter((r) => r.count > 0)
+    .sort((a, b) => b.count - a.count);
+
   return {
     meta: {
       campus,
@@ -414,6 +452,10 @@ export function computeDashboard(
       rejectedTotal,
       decidedTotal,
       pending,
+    },
+    neverAttended: {
+      total: neverUnique.size,
+      byGroup: neverAttendedByGroup,
     },
   };
 }
